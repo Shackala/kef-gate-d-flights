@@ -251,7 +251,8 @@
   </div>
 
 <script>
-  let currentTab = 'arrivals';
+  const TABS = ['arrivals', 'departures', 'heimavellir', 'cargo'];
+  let currentTab = (function() { try { const t = localStorage.getItem('kef-tab'); return TABS.includes(t) ? t : 'arrivals'; } catch { return 'arrivals'; } })();
   let firstLoad = true;
   let radarOpen = false;
 
@@ -634,6 +635,7 @@
 
   function switchTab(tab) {
     currentTab = tab;
+    try { localStorage.setItem('kef-tab', tab); } catch {}
     document.querySelectorAll('[data-tab]').forEach(btn => {
       btn.classList.toggle('tab-active', btn.dataset.tab === tab);
       btn.classList.toggle('font-semibold', btn.dataset.tab === tab);
@@ -767,8 +769,7 @@
       if (firstLoad) {
         firstLoad = false;
         document.getElementById('colorLegend').classList.remove('hidden');
-        switchTab('arrivals');
-        document.getElementById('arrivalsPanel').classList.remove('hidden');
+        switchTab(currentTab);
       }
     }
   }
