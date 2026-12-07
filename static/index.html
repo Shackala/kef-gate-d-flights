@@ -118,7 +118,7 @@
         <table class="table table-sm table-zebra w-full">
           <thead>
             <tr class="text-xs uppercase tracking-wider">
-              <th>Flug</th><th>Uppruni</th><th>STA</th><th>ETA</th><th>Staða</th><th>Stand</th><th>Hlið</th>
+              <th>Flug</th><th>Uppruni</th><th>STA</th><th>ETA</th><th>Staða</th><th>Stand</th><th>Hlið</th><th class="text-right" title="Fjarlægð frá Keflavíkurflugvelli">Fjarlægð</th><th class="text-right" title="Flughæð í fetum">Hæð</th>
             </tr>
           </thead>
           <tbody id="arrivalsBody"></tbody>
@@ -340,7 +340,7 @@
     const tr = document.createElement('tr');
     tr.className = 'track-row';
     const td = document.createElement('td');
-    td.colSpan = 7;
+    td.colSpan = 9;
     td.style.padding = '0';
     td.appendChild(track.host);
     tr.appendChild(td);
@@ -674,7 +674,7 @@
         arrEmpty.classList.remove('hidden');
       } else {
         arrEmpty.classList.add('hidden');
-        arrBody.innerHTML = data.arrivals.map(f => { const rc = getRowColor(f.sta, f.eta); return `<tr style="${rc}" data-flight="${f.flight}">
+        arrBody.innerHTML = data.arrivals.map(f => { const rc = getRowColor(f.sta, f.eta); return `<tr style="${rc}" data-flight="${f.flight}" data-done="${/landed|bag|belt|cancel/i.test(f.status || '') ? 1 : 0}">
           <td class="font-mono font-semibold"><button class="flight-btn" onclick="toggleTrack('${f.flight}')" title="Sjá staðsetningu á korti">${f.flight}</button></td>
           <td>${f.origin}</td>
           <td class="font-mono">${f.sta || '—'}</td>
@@ -682,10 +682,13 @@
           <td>${statusBadge(f.status)}</td>
           <td class="font-mono">${f.stand || '—'}</td>
           <td class="font-mono font-semibold">${f.gate}</td>
+          <td class="font-mono text-right whitespace-nowrap pos-dist"><span class="opacity-40">—</span></td>
+          <td class="font-mono text-right whitespace-nowrap pos-alt"><span class="opacity-40">—</span></td>
         </tr>`; }).join('');
       }
       document.getElementById('arrCount').textContent = data.arrivals.length;
       applyTrackRow();   // setur opið kort aftur inn eftir endurteikningu (án blikks)
+      applyPositions();
 
       // Departures
       const depBody = document.getElementById('departuresBody');
@@ -770,11 +773,65 @@
     }
   }
 
-  function manualRefresh() { fetchFlights(false); }
+  // ------------------------------------------------------------------
+  // Komur: fjarlægð frá KEF og flughæð — uppfært á staðnum, án endurteikningar
+  // ------------------------------------------------------------------
+  let positions = {};
+  const DASH = '<span class="opacity-40">—</span>';
+  function fmtInt(n) { return Math.round(n).toLocaleString('is-IS'); }
+
+  function applyPositions() {
+    const seen = new Set();
+    document.querySelectorAll('#arrivalsBody tr[data-flight]').forEach(row => {
+      const dCell = row.querySelector('.pos-dist'), aCell = row.querySelector('.pos-alt');
+      if (!dCell || !aCell) return;
+      const fl = row.dataset.flight;
+      const p = positions[fl];
+      // Lent flug og endurtekin flugnúmer (t.d. sama flug á morgun) fá enga stöðu
+      if (!p || row.dataset.done === '1' || seen.has(fl)) {
+        dCell.innerHTML = DASH; aCell.innerHTML = DASH; dCell.title = aCell.title = '';
+        return;
+      }
+      seen.add(fl);
+      const approx = p.est || p.stale;
+      const cls = p.stale ? ' class="opacity-50"' : '';
+      const mins = Math.round(p.age / 60);
+      const tip = p.stale ? 'Síðasta þekkta staða fyrir ' + mins + ' mín — vélin er utan ADS-B þekju'
+                : p.est ? 'Áætluð staða út frá stefnu og hraða (gögn ' + (p.age < 90 ? p.age + ' sek' : mins + ' mín') + ' gömul)'
+                : 'Bein staða';
+      dCell.innerHTML = '<span' + cls + '>' + (approx ? '~' : '')
+        + (p.dist_km >= 100 ? fmtInt(p.dist_km) : p.dist_km.toFixed(1).replace('.', ',')) + ' km</span>';
+      let alt = DASH;
+      if (p.alt != null) {
+        if (p.alt <= 100) alt = '<span' + cls + '>Á jörðu</span>';
+        else {
+          const arrow = p.stale || p.vert == null || Math.abs(p.vert) < 300 ? '' : (p.vert < 0 ? ' ↓' : ' ↑');
+          alt = '<span' + cls + '>' + fmtInt(Math.round(p.alt / 100) * 100) + ' ft' + arrow + '</span>';
+        }
+      }
+      aCell.innerHTML = alt;
+      dCell.title = aCell.title = tip + ' · ' + (p.source || '');
+    });
+  }
+
+  async function fetchPositions() {
+    try {
+      const res = await fetch('/api/positions', { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) throw new Error('positions http ' + res.status);
+      positions = (await res.json()).positions || {};
+      applyPositions();
+    } catch (e) {
+      console.warn('Staðsetningar mistókust:', e);   // þögult — reynum aftur
+    }
+  }
+
+  function manualRefresh() { fetchFlights(false); fetchPositions(); }
 
   // Initial load + auto-refresh
   fetchFlights(true);
   setInterval(() => fetchFlights(false), 15000);
+  fetchPositions();
+  setInterval(fetchPositions, 10000);
 </script>
 </body>
 </html>
