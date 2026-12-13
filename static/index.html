@@ -46,6 +46,16 @@
     @keyframes popIn { from { opacity: 0; transform: translate(-50%,-50%) scale(0.9); } to { opacity: 1; transform: translate(-50%,-50%) scale(1); } }
     .radar-backdrop { position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:40;animation:fadeInBg .25s ease; }
     .radar-popup { position:fixed;z-index:50;top:50%;left:50%;transform:translate(-50%,-50%);width:min(90vw,900px);height:min(80vh,650px);border-radius:1rem;overflow:hidden;box-shadow:0 25px 50px -12px rgba(0,0,0,.5);animation:popIn .3s ease; }
+    tr.has-inbound { cursor: help; }
+    #inbTip { position: fixed; z-index: 9000; max-width: 300px; pointer-events: none;
+      padding: 10px 12px; border-radius: 10px; font-size: 0.8rem; line-height: 1.45;
+      background: oklch(var(--b1)); color: oklch(var(--bc)); border: 1px solid oklch(var(--bc) / 0.25);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.35); }
+    #inbTip .lbl { opacity: 0.6; }
+    #inbTip .zone { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; color: #fff; }
+    #inbTip .zone-in { background: #2563eb; }
+    #inbTip .zone-out { background: #d97706; }
+    #inbTip .zone-unk { background: #6b7280; }
   </style>
 </head>
 <body class="min-h-screen bg-base-100 p-4">
@@ -620,9 +630,63 @@
     return `<span class="${cls}">${status}</span>`;
   }
 
+  // Brottfarir: sveima yfir flugi til að sjá hvaðan sama vél (A/C Reg) kom
+  const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  function inboundHtml(d) {
+    let h = `<div class="font-semibold mb-1">✈️ ${esc(d.reg || 'Vél óþekkt')}${d.actype ? ' <span class="lbl">(' + esc(d.actype) + ')</span>' : ''}</div>`;
+    if (!d.reg) return h + '<div class="lbl">Vél hefur ekki verið skráð á þetta flug.</div>';
+    const i = d.inbound;
+    if (!i) return h + '<div class="lbl">Engin koma fannst fyrir þessa vél á töflunni.</div>';
+    const g = i.ground_min, gt = g >= 60 ? Math.floor(g / 60) + ' klst ' + (g % 60) + ' mín' : g + ' mín';
+    const z = i.zone;
+    const zb = !z ? '<span class="zone zone-unk">Schengen-staða óþekkt</span>'
+      : z.schengen == null ? ''
+      : z.schengen ? '<span class="zone zone-in">Innan Schengen</span>'
+      : '<span class="zone zone-out">Utan Schengen</span>';
+    h += `<div><span class="lbl">Kemur frá:</span> <b>${esc(i.origin)}</b>${z ? ' <span class="lbl">(' + esc(z.country) + ')</span>' : ''}</div>
+      <div class="my-1">${zb}</div>
+      <div><span class="lbl">Flug:</span> <span class="font-mono">${esc(i.flight)}</span></div>
+      <div><span class="lbl">STA:</span> <span class="font-mono">${esc(i.sta || '—')}</span>${i.eta ? ' · <span class="lbl">ETA:</span> <span class="font-mono">' + esc(i.eta) + '</span>' : ''}</div>`;
+    if (i.status) h += `<div><span class="lbl">Staða:</span> ${esc(i.status)}</div>`;
+    if (i.stand || i.gate) h += `<div><span class="lbl">Stæði:</span> <span class="font-mono">${esc(i.stand || '—')}</span> · <span class="lbl">Hlið:</span> <span class="font-mono">${esc(i.gate || '—')}</span></div>`;
+    h += `<div><span class="lbl">Tími á jörðu (áætlun):</span> ${gt}</div>`;
+    return h;
+  }
+  (function() {
+    let tip = null, cur = null;
+    function hide() { if (tip) tip.remove(); tip = null; cur = null; }
+    function place(x, y) {
+      if (!tip) return;
+      const w = tip.offsetWidth, h = tip.offsetHeight;
+      let l = x + 16, t = y + 16;
+      if (l + w > innerWidth - 8) l = Math.max(8, x - w - 16);
+      if (t + h > innerHeight - 8) t = Math.max(8, y - h - 16);
+      tip.style.left = l + 'px'; tip.style.top = t + 'px';
+    }
+    function show(row, x, y) {
+      let d; try { d = JSON.parse(row.dataset.inb); } catch { return; }
+      if (!tip) { tip = document.createElement('div'); tip.id = 'inbTip'; document.body.appendChild(tip); }
+      tip.innerHTML = inboundHtml(d); cur = row.dataset.inb; place(x, y);
+    }
+    document.addEventListener('mousemove', e => {
+      const row = e.target.closest && e.target.closest('tr.has-inbound');
+      if (!row) { if (tip) hide(); return; }
+      if (cur !== row.dataset.inb) show(row, e.clientX, e.clientY); else place(e.clientX, e.clientY);
+    });
+    // Snertiskjár: ýta á röð til að sýna, ýta annars staðar til að fela
+    document.addEventListener('click', e => {
+      const row = e.target.closest && e.target.closest('tr.has-inbound');
+      if (!row) return hide();
+      if (cur === row.dataset.inb && !matchMedia('(hover: hover)').matches) return hide();
+      show(row, e.clientX, e.clientY);
+    });
+    addEventListener('scroll', hide, true);
+  })();
+
   function depRow(f) {
     const rc = getRowColor(f.std, f.etd);
-    return `<tr style="${rc}">
+    const inb = esc(JSON.stringify({ reg: f.reg || '', actype: f.actype || '', inbound: f.inbound || null }));
+    return `<tr style="${rc}" class="has-inbound" data-inb="${inb}">
       <td class="font-mono font-semibold">${f.flight}</td>
       <td>${f.destination}</td>
       <td class="font-mono">${f.std || '—'}</td>
