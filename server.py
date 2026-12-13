@@ -12,6 +12,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 import requests
 from bs4 import BeautifulSoup
+from places import classify as classify_place
 
 app = Flask(__name__, static_folder="static")
 CORS(app)
@@ -222,6 +223,70 @@ def scrape_cargo():
     }
 
 
+# ----------------------------------------------------------------------
+# Tenging brottfarar við komu sömu vélar (A/C Reg) — "hvaðan kom vélin?"
+# ----------------------------------------------------------------------
+_inbound_seen = {}          # (reg, flight, abs_min) -> komufærsla; man komur sem detta af töflunni
+INBOUND_KEEP_MIN = 36 * 60  # geymt í 36 klst
+INBOUND_MAX_GAP_MIN = 20 * 60  # koma eldri en 20 klst fyrir brottför telst ekki sama snúningur
+
+
+def _hhmm(t):
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})", t or "")
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def _abs_minutes(times):
+    """Breytir röð klukkutíma (tímaröð, getur farið yfir miðnætti) í mínútur frá
+    miðnætti í dag (UTC = íslenskur tími). Fyrsta röðin er fest við núverandi tíma."""
+    now = time.gmtime()
+    now_min = now.tm_hour * 60 + now.tm_min
+    day0 = int(time.time() // 86400) * 1440
+    out, day, prev = [], None, None
+    for t in times:
+        m = _hhmm(t)
+        if m is None:
+            out.append(None)
+            continue
+        if day is None:
+            day = -1 if m - now_min > 720 else (1 if now_min - m > 720 else 0)
+        elif prev is not None and prev - m > 360:
+            day += 1
+        prev = m
+        out.append(day0 + day * 1440 + m)
+    return out
+
+
+def _norm_reg(r):
+    return re.sub(r"[^A-Z0-9]", "", (r or "").upper())
+
+
+def _link_inbound(arr_all, dep_entries):
+    """arr_all: allar komur (ekki bara Hlið D) með 'abs'. Setur 'inbound' á hverja brottför."""
+    now_abs = int(time.time() // 60)
+    for a in arr_all:
+        if a.get("reg") and a.get("abs") is not None:
+            _inbound_seen[(a["reg"], a["flight"], a["abs"])] = a
+    for k in [k for k in _inbound_seen if k[2] < now_abs - INBOUND_KEEP_MIN]:
+        _inbound_seen.pop(k, None)
+    by_reg = {}
+    for (reg, _f, _t), a in _inbound_seen.items():
+        by_reg.setdefault(reg, []).append(a)
+    for d in dep_entries:
+        d["inbound"] = None
+        reg, t = d.get("reg"), d.get("abs")
+        if not reg or t is None:
+            continue
+        cands = [a for a in by_reg.get(reg, []) if t - INBOUND_MAX_GAP_MIN <= a["abs"] < t]
+        if not cands:
+            continue
+        a = max(cands, key=lambda x: x["abs"])
+        d["inbound"] = {k: a.get(k, "") for k in
+                        ("flight", "origin", "sta", "eta", "status", "stand", "gate")}
+        d["inbound"]["ground_min"] = t - a["abs"]
+        d["inbound"]["zone"] = classify_place(a.get("origin", ""))
+
+
 def scrape_flights():
     """Scrape KEF airport FIDS page and return Gate D flights."""
     try:
@@ -239,6 +304,7 @@ def scrape_flights():
     arrivals = []
     departures = []
     all_departures_raw = []  # All departures before gate filter (for FI filtering)
+    all_arrivals_raw = []    # Allar komur (öll hlið) — til að rekja hvaðan vél kom
 
     for table in tables:
         rows = table.find_all("tr")
@@ -262,15 +328,32 @@ def scrape_flights():
             else:
                 continue
 
+        parsed = []
         for row in rows[1:]:
             cells = [td.get_text(strip=True) for td in row.find_all(["th", "td"])]
             if len(cells) < len(headers):
                 continue
+            parsed.append(dict(zip(headers, cells)))
+        abs_times = _abs_minutes([m.get("sta" if is_arrival else "std", "") for m in parsed])
 
-            cell_map = dict(zip(headers, cells))
+        for cell_map, abs_t in zip(parsed, abs_times):
+            reg = _norm_reg(cell_map.get("a/c reg", ""))
+            actype = cell_map.get("a/c type", "")
             gate = cell_map.get("gate", "")
             is_gate_d = bool(re.match(r"^D\d*", gate, re.IGNORECASE))
 
+            if is_arrival:
+                all_arrivals_raw.append({
+                    "flight": cell_map.get("flight", ""),
+                    "origin": cell_map.get("origin", ""),
+                    "sta": cell_map.get("sta", ""),
+                    "eta": cell_map.get("eta", ""),
+                    "status": cell_map.get("status", ""),
+                    "stand": cell_map.get("stand", ""),
+                    "gate": gate,
+                    "reg": reg,
+                    "abs": abs_t,
+                })
             if is_arrival and is_gate_d:
                 arrivals.append({
                     "flight": cell_map.get("flight", ""),
@@ -291,11 +374,17 @@ def scrape_flights():
                     "status": cell_map.get("status", ""),
                     "stand": cell_map.get("stand", ""),
                     "gate": gate,
+                    "reg": reg,
+                    "actype": actype,
+                    "abs": abs_t,
                 }
                 if is_gate_d:
                     departures.append(dep_entry)
                 # Collect all departures for FI filtering
-                all_departures_raw.append({**dep_entry, "is_gate_d": is_gate_d})
+                dep_entry["is_gate_d"] = is_gate_d
+                all_departures_raw.append(dep_entry)
+
+    _link_inbound(all_arrivals_raw, all_departures_raw)
 
     # Heimavellir: FI flights at Gate D, split by time
     fi_morning = []
@@ -320,6 +409,9 @@ def scrape_flights():
             "status": d["status"],
             "stand": d.get("stand", ""),
             "gate": d["gate"],
+            "reg": d.get("reg", ""),
+            "actype": d.get("actype", ""),
+            "inbound": d.get("inbound"),
         }
         if 6 <= hour <= 12:
             fi_morning.append(entry)
